@@ -122,3 +122,31 @@ fetch_*.py         # original GBFS exploration scripts
 ## Scope
 
 This is a local single-broker portfolio implementation, not a managed production deployment. The existing Compose container is not changed to avoid disrupting your earlier Kafka data; deleting the container can lose its retained messages. Gold recomputes the retained Silver history each cycle, which is reasonable for a small local dataset but should be made incremental at larger scale. Kafka replication, cloud object storage, schema registry, durable Bronze replay, distributed compute, external alert delivery, and continuous deployment are future extensions. Source data may change or be temporarily unavailable. No simulated or unverified operational results are claimed.
+
+## Reproducible synthetic performance benchmarks
+
+The benchmark exercises the production Silver parsing, validation, deduplication, and Delta sinks on deterministic **synthetic Kafka-shaped** observations. It is isolated from live API data, Kafka, and existing checkpoints. It does not claim live Kafka throughput.
+
+Start with a small workload to verify local setup:
+
+```bash
+python -m bikeshare.benchmark --sizes 10000 --shuffle-partitions 4 8
+```
+
+Run the scale suite and compare Spark shuffle configurations:
+
+```bash
+python -m bikeshare.benchmark --sizes 1000000 5000000 10000000 --shuffle-partitions 4 8 --trials 1
+```
+
+Each case adds 5% duplicate events and 1% invalid records to its valid-event target. It measures initial Silver processing wall-clock time (including lazy synthetic generation and Delta writes, not JVM startup), input rows/sec, and recovery retry time. It checks all final fact IDs and quarantine offsets for uniqueness. An incremental batch simulates a failure after the fact commit but before quarantine commit, then validates the result after replaying the same batch. This is a **simulated sink-level partial-write recovery**, not a full Kafka/checkpoint crash test.
+
+The initial stress batch intentionally exceeds the live query's 50,000-offset trigger cap; this is a Spark/Delta batch scalability benchmark. The incremental test caps new observations at 50,000. For robust comparisons, run several trials; the runner alternates configuration order and reports medians. Compare equivalent workload sizes on the same hardware, and distinguish a synthetic result from actual live-feed results.
+
+Results are saved incrementally as JSON to `data/benchmarks/results.json` (change with `--output`). The file includes environment details, input counts, timing, and verified output counts. Each test uses and cleans up its own temporary Delta directory; live tables are not touched. Large workloads may need additional driver memory/disk. For example, on a sufficiently provisioned machine:
+
+```bash
+PYSPARK_SUBMIT_ARGS="--driver-memory 4g pyspark-shell" python -m bikeshare.benchmark --sizes 1000000 5000000 10000000 --shuffle-partitions 4 8 --trials 3
+```
+
+The synthetic benchmark workflow runs the 1M, 5M and 10M cases independently on GitHub hosted runners and uploads JSON reports. A failed or incomplete run is not a verified benchmark; only cite results with `complete: true` and successful integrity checks. Runtime comparisons are environment-specific, and one trial is indicative rather than a statistically robust optimization claim.

@@ -99,3 +99,13 @@ class SparkIntegrationTests(unittest.TestCase):
                 refresh(self.spark, snapshot)
                 rows = self.spark.read.format("delta").load(str(dim)).collect()
                 self.assertEqual([(row.station_id, row.name) for row in rows], [("A", "Current")])
+
+    def test_benchmark_case_recovers_partial_write(self):
+        from bikeshare.benchmark import benchmark_case
+        with tempfile.TemporaryDirectory() as tmp:
+            result = benchmark_case(self.spark, 1000, 4, 1, Path(tmp))
+        self.assertEqual(result["initial_input_rows"], 1060)
+        self.assertEqual(result["verified_final_fact_rows"], 1100)
+        self.assertEqual(result["verified_final_distinct_event_ids"], 1100)
+        self.assertEqual(result["verified_quarantine_rows"], 11)
+        self.assertTrue(result["injected_failure_recovered"])
