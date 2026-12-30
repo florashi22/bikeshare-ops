@@ -1,0 +1,6 @@
+pyspark==4.0.1
+delta-spark==4.0.0
+confluent-kafka>=2.8,<3
+requests>=2.32,<3
+pandas>=2.2.3,<3
+streamlit>=1.42,<2
