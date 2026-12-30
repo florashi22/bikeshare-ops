@@ -164,4 +164,25 @@ Source: [GitHub Actions run 52678326119](https://github.com/florashi22/bikeshare
 
 The 5M case verified 5,050,000 distinct fact events and 50,500 distinct quarantine offsets after replay, accounting for all 252,500 intentionally duplicated observations and all 50,500 intentionally invalid rows (initial plus incremental batch). The 53,000-row incremental batch was retried after an injected interruption between the two sink commits without duplicate fact or quarantine keys. All integrity checks passed in both successful size jobs. The overall workflow was marked failed because the 10M case exhausted JVM heap during parsed-batch caching; it is not a successful result.
 
-To address that bottleneck, the next configuration uses 32 synthetic source partitions, disk-only parsed cache, an 8 GiB heap and 8/16 shuffle partitions. The production streaming query retains its bounded micro-batch and default caching behavior. The new configuration changes multiple variables, so cross-configuration timing is not an isolated causal estimate of any one optimization.
+To address that bottleneck, the updated configuration uses 32 synthetic source partitions, disk-only parsed cache, an 8 GiB heap and 8/16 shuffle partitions. The production streaming query retains its bounded micro-batch and default caching behavior. The new configuration changes multiple variables, so cross-configuration timing is not an isolated causal estimate of any one optimization.
+
+### Successful large-scale rerun (December 29, 2026)
+
+**10.6M synthetic input rows processed in 95.523 seconds (110,968 rows/s).** The fastest observed 5.3M-row case reached 157,275 rows/s in 33.699 seconds.
+
+Source: [successful GitHub Actions benchmark run 52680037807](https://github.com/florashi22/bikeshare-ops/actions/runs/52680037807), commit `e99ca1f`. All three workload jobs and [pipeline unit/Spark–Delta integration checks](https://github.com/florashi22/bikeshare-ops/actions/runs/52680037806) passed. [Verified machine-readable report](benchmarks/verified-52680037807.json) retains every measured case, environment settings, and job IDs.
+
+Environment: GitHub-hosted Ubuntu runner (15 GiB RAM reported), Spark 4.0.1 and Delta 4.0.0, local[4], 8 GiB JVM heap, 32 synthetic source partitions and disk-only parsed-batch caching. One trial per configuration.
+
+| Unique initial events | Input rows incl. injected defects | Shuffle partitions | Initial time | Input rows/sec | Retry after partial write |
+|---:|---:|---:|---:|---:|---:|
+| 1,000,000 | 1,060,000 | 8 | 22.117 s | 47,927 | 7.571 s |
+| 1,000,000 | 1,060,000 | 16 | 13.046 s | 81,251 | 5.118 s |
+| 5,000,000 | 5,300,000 | 8 | 40.469 s | 130,963 | 7.191 s |
+| 5,000,000 | 5,300,000 | 16 | 33.699 s | 157,275 | 5.947 s |
+| 10,000,000 | 10,600,000 | 8 | 96.664 s | 109,659 | 9.584 s |
+| 10,000,000 | 10,600,000 | 16 | 95.523 s | 110,968 | 7.974 s |
+
+The 10M case verified **10,050,000 distinct fact events** and **100,500 distinct quarantine offsets** after a simulated partial-write failure and retry, accounting for all **502,500 injected duplicate observations** and **100,500 invalid observations** across the initial and incremental batches. The 53,000-row incremental recovery batch completed its retry in 7.974 seconds in the 16-shuffle-partition configuration. All integrity assertions passed.
+
+The 10M baseline failed with a JVM heap error; smaller source partitions, disk-backed caching and a larger heap enabled the rerun to succeed. These are synthetic Spark/Delta sink benchmarks on one runner per size, not measured API/Kafka or sustained production throughput. The numbers are indicative single trials, not a controlled causal performance comparison. 
