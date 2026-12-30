@@ -29,7 +29,7 @@ def workload_counts(unique):
     }
 
 
-def make_raw(spark, unique_start, unique, duplicates, invalid, first_offset, duplicate_start, duplicate_pool):
+def make_raw(spark, unique_start, unique, duplicates, invalid, first_offset, duplicate_start, duplicate_pool, source_partitions=8):
     """Create Kafka-shaped deterministic rows in Spark, with no Python row loop.
 
     Offsets are synthetic, monotonically increasing within each of 3 partitions.
@@ -38,7 +38,7 @@ def make_raw(spark, unique_start, unique, duplicates, invalid, first_offset, dup
     from pyspark.sql import functions as F
 
     total = unique + duplicates + invalid
-    source = spark.range(total, numPartitions=8).withColumnRenamed("id", "row_id")
+    source = spark.range(total, numPartitions=source_partitions).withColumnRenamed("id", "row_id")
     logical = (
         F.when(F.col("row_id") < unique, F.lit(unique_start) + F.col("row_id"))
         .when(F.col("row_id") < unique + duplicates,
@@ -99,7 +99,8 @@ class InjectedFailure(RuntimeError):
     pass
 
 
-def benchmark_case(spark, unique, shuffle_partitions, trial, work_dir):
+def benchmark_case(spark, unique, shuffle_partitions, trial, work_dir, *,
+                   source_partitions=8, cache_on_disk=False):
     from . import silver
 
     spark.conf.set("spark.sql.shuffle.partitions", str(shuffle_partitions))
@@ -116,9 +117,9 @@ def benchmark_case(spark, unique, shuffle_partitions, trial, work_dir):
     # Warm up a tiny Spark action; timings below still include real lazy source generation,
     # parsing, validation, shuffle, deduplication, and Delta transaction time.
     spark.range(1000).count()
-    initial = silver.parse(make_raw(spark, 0, unique, duplicates, invalid, 0, 0, unique))
+    initial = silver.parse(make_raw(spark, 0, unique, duplicates, invalid, 0, 0, unique, source_partitions))
     started = time.perf_counter()
-    silver.process_batch(initial, 0, fact, quarantine)
+    silver.process_batch(initial, 0, fact, quarantine, cache_on_disk=cache_on_disk)
     initial_seconds = time.perf_counter() - started
     check_equal(count_rows(spark, fact), unique, "initial fact rows")
     check_equal(count_rows(spark, quarantine), invalid, "initial quarantine rows")
@@ -127,7 +128,7 @@ def benchmark_case(spark, unique, shuffle_partitions, trial, work_dir):
     # events at fresh offsets, and invalid rows. Inject failure AFTER the fact write
     # completes but before the quarantine write, then replay the same micro-batch.
     next_batch = silver.parse(make_raw(spark, unique, incremental, repeat, new_invalid,
-                                      initial_rows, 0, unique))
+                                      initial_rows, 0, unique, source_partitions))
     insert_new = silver.insert_new
 
     def fail_quarantine(df, path, keys):
@@ -138,7 +139,7 @@ def benchmark_case(spark, unique, shuffle_partitions, trial, work_dir):
     started = time.perf_counter()
     try:
         with patch.object(silver, "insert_new", side_effect=fail_quarantine):
-            silver.process_batch(next_batch, 1, fact, quarantine)
+            silver.process_batch(next_batch, 1, fact, quarantine, cache_on_disk=cache_on_disk)
     except InjectedFailure:
         failed_seconds = time.perf_counter() - started
     else:
@@ -147,7 +148,7 @@ def benchmark_case(spark, unique, shuffle_partitions, trial, work_dir):
     check_equal(count_rows(spark, quarantine), invalid, "quarantine rows before retry")
 
     started = time.perf_counter()
-    silver.process_batch(next_batch, 1, fact, quarantine)
+    silver.process_batch(next_batch, 1, fact, quarantine, cache_on_disk=cache_on_disk)
     recovery_seconds = time.perf_counter() - started
     expected_fact = unique + incremental
     expected_bad = invalid + new_invalid
@@ -202,11 +203,15 @@ def main():
     parser.add_argument("--sizes", type=int, nargs="+", default=[100_000],
                         help="Unique valid initial events per case, excluding injected defects")
     parser.add_argument("--shuffle-partitions", type=int, nargs="+", default=[4, 8])
+    parser.add_argument("--source-partitions", type=int, default=8,
+                        help="Parallel Spark partitions for synthetic input generation")
+    parser.add_argument("--disk-cache", action="store_true",
+                        help="Store parsed stress-batch cache on disk instead of memory")
     parser.add_argument("--trials", type=int, default=1)
     parser.add_argument("--output", type=Path, default=C.DATA / "benchmarks" / "results.json")
     args = parser.parse_args()
-    if min(args.sizes) < 100 or min(args.shuffle_partitions) < 1 or args.trials < 1:
-        parser.error("sizes >= 100, shuffle partitions >= 1, trials >= 1")
+    if min(args.sizes) < 100 or min(args.shuffle_partitions) < 1 or args.trials < 1 or args.source_partitions < 1:
+        parser.error("sizes >= 100, source/shuffle partitions >= 1, trials >= 1")
     if len(set(args.sizes)) != len(args.sizes) or len(set(args.shuffle_partitions)) != len(args.shuffle_partitions):
         parser.error("sizes and shuffle partitions must not contain duplicates")
     from .spark_common import session
@@ -223,7 +228,8 @@ def main():
         "logical_cpus": os.cpu_count(),
         "spark_master": spark.sparkContext.master,
         "spark_driver_memory": spark.sparkContext.getConf().get("spark.driver.memory", "default"),
-        "source_partitions": 8,
+        "source_partitions": args.source_partitions,
+        "parsed_batch_cache": "disk_only" if args.disk_cache else "default",
         "results": [],
         "summary": [],
         "complete": False,
@@ -238,7 +244,9 @@ def main():
                     # Each test receives a new, isolated directory; temp cleanup never
                     # deletes the project's original Silver tables/checkpoints.
                     with tempfile.TemporaryDirectory(prefix="case-", dir=args.output.parent) as folder:
-                        result = benchmark_case(spark, size, partitions, trial, Path(folder))
+                        result = benchmark_case(spark, size, partitions, trial, Path(folder),
+                                                    source_partitions=args.source_partitions,
+                                                    cache_on_disk=args.disk_cache)
                     metadata["results"].append(result)
                     metadata["summary"] = summarize(metadata["results"])
                     atomic_json(args.output, metadata)

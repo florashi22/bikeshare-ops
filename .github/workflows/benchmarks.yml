@@ -30,9 +30,11 @@ jobs:
       - name: Run synthetic workload and recovery checks
         env:
           SPARK_LOCAL_IP: '127.0.0.1'
-          PYSPARK_SUBMIT_ARGS: '--driver-memory 4g pyspark-shell'
+          PYSPARK_SUBMIT_ARGS: '--driver-memory 8g pyspark-shell'
         run: |
-          python -m bikeshare.benchmark --sizes ${{ matrix.size }} --shuffle-partitions 4 8 --output data/benchmarks/benchmark-${{ matrix.size }}.json
+          free -h
+          df -h .
+          python -m bikeshare.benchmark --sizes ${{ matrix.size }} --source-partitions 32 --shuffle-partitions 8 16 --disk-cache --output data/benchmarks/benchmark-${{ matrix.size }}.json
       - name: Publish benchmark report
         if: always()
         uses: actions/upload-artifact@v4

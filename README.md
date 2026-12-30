@@ -121,7 +121,7 @@ fetch_*.py         # original GBFS exploration scripts
 
 ## Scope
 
-This is a local single-broker portfolio implementation, not a managed production deployment. The existing Compose container is not changed to avoid disrupting your earlier Kafka data; deleting the container can lose its retained messages. Gold recomputes the retained Silver history each cycle, which is reasonable for a small local dataset but should be made incremental at larger scale. Kafka replication, cloud object storage, schema registry, durable Bronze replay, distributed compute, external alert delivery, and continuous deployment are future extensions. Source data may change or be temporarily unavailable. No simulated or unverified operational results are claimed.
+This is a local single-broker portfolio implementation, not a managed production deployment. The existing Compose container is not changed to avoid disrupting your earlier Kafka data; deleting the container can lose its retained messages. Gold recomputes the retained Silver history each cycle, which is reasonable for a small local dataset but should be made incremental at larger scale. Kafka replication, cloud object storage, schema registry, durable Bronze replay, distributed compute, external alert delivery, and continuous deployment are future extensions. Source data may change or be temporarily unavailable. Synthetic performance tests are explicitly labeled; no unverified operational results are claimed.
 
 ## Reproducible synthetic performance benchmarks
 
@@ -136,7 +136,7 @@ python -m bikeshare.benchmark --sizes 10000 --shuffle-partitions 4 8
 Run the scale suite and compare Spark shuffle configurations:
 
 ```bash
-python -m bikeshare.benchmark --sizes 1000000 5000000 10000000 --shuffle-partitions 4 8 --trials 1
+python -m bikeshare.benchmark --sizes 1000000 5000000 10000000 --source-partitions 32 --shuffle-partitions 8 16 --disk-cache --trials 1
 ```
 
 Each case adds 5% duplicate events and 1% invalid records to its valid-event target. It measures initial Silver processing wall-clock time (including lazy synthetic generation and Delta writes, not JVM startup), input rows/sec, and recovery retry time. It checks all final fact IDs and quarantine offsets for uniqueness. An incremental batch simulates a failure after the fact commit but before quarantine commit, then validates the result after replaying the same batch. This is a **simulated sink-level partial-write recovery**, not a full Kafka/checkpoint crash test.
@@ -146,7 +146,22 @@ The initial stress batch intentionally exceeds the live query's 50,000-offset tr
 Results are saved incrementally as JSON to `data/benchmarks/results.json` (change with `--output`). The file includes environment details, input counts, timing, and verified output counts. Each test uses and cleans up its own temporary Delta directory; live tables are not touched. Large workloads may need additional driver memory/disk. For example, on a sufficiently provisioned machine:
 
 ```bash
-PYSPARK_SUBMIT_ARGS="--driver-memory 4g pyspark-shell" python -m bikeshare.benchmark --sizes 1000000 5000000 10000000 --shuffle-partitions 4 8 --trials 3
+PYSPARK_SUBMIT_ARGS="--driver-memory 8g pyspark-shell" python -m bikeshare.benchmark --sizes 1000000 5000000 10000000 --source-partitions 32 --shuffle-partitions 8 16 --disk-cache --trials 3
 ```
 
 The synthetic benchmark workflow runs the 1M, 5M and 10M cases independently on GitHub hosted runners and uploads JSON reports. A failed or incomplete run is not a verified benchmark; only cite results with `complete: true` and successful integrity checks. Runtime comparisons are environment-specific, and one trial is indicative rather than a statistically robust optimization claim.
+
+### Verified baseline results (December 29, 2026)
+
+Source: [GitHub Actions run 52678326119](https://github.com/florashi22/bikeshare-ops/actions/runs/52678326119), commit `8b203d1`. Spark 4.0.1, Delta 4.0.0, local[4], 4 GiB driver heap, 8 synthetic source partitions, default parsed-batch cache, one trial per configuration.
+
+| Unique initial events | Input rows incl. injected defects | Shuffle partitions | Initial time | Input rows/sec | Retry after partial write |
+|---:|---:|---:|---:|---:|---:|
+| 1,000,000 | 1,060,000 | 4 | 21.059 s | 50,334 | 6.651 s |
+| 1,000,000 | 1,060,000 | 8 | 12.973 s | 81,709 | 4.879 s |
+| 5,000,000 | 5,300,000 | 4 | 42.228 s | 125,508 | 6.833 s |
+| 5,000,000 | 5,300,000 | 8 | 36.417 s | 145,535 | 5.278 s |
+
+The 5M case verified 5,050,000 distinct fact events and 50,500 distinct quarantine offsets after replay, accounting for all 252,500 intentionally duplicated observations and all 50,500 intentionally invalid rows (initial plus incremental batch). The 53,000-row incremental batch was retried after an injected interruption between the two sink commits without duplicate fact or quarantine keys. All integrity checks passed in both successful size jobs. The overall workflow was marked failed because the 10M case exhausted JVM heap during parsed-batch caching; it is not a successful result.
+
+To address that bottleneck, the next configuration uses 32 synthetic source partitions, disk-only parsed cache, an 8 GiB heap and 8/16 shuffle partitions. The production streaming query retains its bounded micro-batch and default caching behavior. The new configuration changes multiple variables, so cross-configuration timing is not an isolated causal estimate of any one optimization.

@@ -2,6 +2,7 @@
 import argparse
 import logging
 
+from pyspark import StorageLevel
 from pyspark.sql import functions as F, types as T, Window
 from . import config as C
 from .spark_common import insert_new, session
@@ -81,8 +82,10 @@ def split_and_deduplicate(batch):
     return valid, bad
 
 
-def process_batch(batch, batch_id, fact_path=C.FACT, quarantine_path=C.QUARANTINE):
-    batch = batch.persist()
+def process_batch(batch, batch_id, fact_path=C.FACT, quarantine_path=C.QUARANTINE, *, cache_on_disk=False):
+    # The live query uses bounded micro-batches. Large synthetic stress batches
+    # can explicitly spill the parsed cache to disk to limit JVM heap pressure.
+    batch = batch.persist(StorageLevel.DISK_ONLY) if cache_on_disk else batch.persist()
     try:
         valid, bad = split_and_deduplicate(batch)
         # Write both sinks before returning: retries re-run idempotent MERGEs.
