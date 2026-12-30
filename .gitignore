@@ -1,0 +1,13 @@
+
+.venv/
+data/
+checkpoints/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+.env.*
+*.log
+spark-warehouse/
+metastore_db/
+.ipynb_checkpoints/
