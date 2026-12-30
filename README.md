@@ -1,0 +1,124 @@
+# Citi Bike Operations Intelligence
+
+An end-to-end local data engineering portfolio project: ingest NYC Citi Bike GBFS station snapshots, stream individual events through Kafka, process micro-batches with Spark Structured Streaming, model reliable Delta Lake tables, and monitor bike and dock availability.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  API[Citi Bike GBFS] --> P[Python producer]
+  P --> B[Bronze JSON archive]
+  P --> K[Kafka: station-status]
+  K --> S[Spark Structured Streaming]
+  S --> Q[Delta quarantine]
+  S --> F[Silver fact_station_status]
+  S -. checkpoint .-> CP[Streaming progress]
+  API --> I[Station information]
+  I --> D[Silver dim_station]
+  F --> G[Gold network metrics and alerts]
+  D --> G
+  G --> UI[Streamlit operations dashboard]
+```
+
+## Quick start (macOS / Linux)
+
+Prerequisites: Python 3.10–3.13 (the original local environment uses 3.13), Java 17 or 21, Docker with Compose. The original Kafka container and topic are reused. Spark dependencies are downloaded through Maven on first launch. Stop any lesson-era streaming or producer scripts before starting the consolidated pipeline.
+
+```bash
+# From the repository root, activate your existing virtualenv.
+# For a new environment: python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+java -version
+docker compose up -d
+python -m bikeshare.pipeline
+```
+
+If your Mac terminal still chooses Java 25, select the Java 17 Homebrew installation first (assuming you installed it):
+
+```bash
+export JAVA_HOME="$(brew --prefix openjdk@17)/libexec/openjdk.jdk/Contents/Home"
+export PATH="$JAVA_HOME/bin:$PATH"
+```
+
+The last command completes one cycle: fetch and archive station snapshots, publish to Kafka, process all available offsets, refresh metadata, compute Gold tables and write an atomic dashboard snapshot. It exits after completion; it does not start Docker itself.
+
+Open a second terminal from the same directory, activate the environment, and run:
+
+```bash
+streamlit run dashboard.py
+```
+
+To keep collecting and refreshing, run:
+
+```bash
+python -m bikeshare.pipeline --continuous
+```
+
+The orchestrator processes available Kafka data with an AvailableNow trigger and refreshes Gold after each cycle; it spaces polls according to the feed TTL or processing duration, whichever is longer. Streamlit refreshes the snapshot every 15 seconds. This is near-real-time micro-batch analytics, not a hard real-time service.
+
+## Data model and guarantees
+
+| Layer | Location / grain |
+|---|---|
+| Bronze | `data/raw/station_status`, `data/raw/station_information`: immutable API snapshots |
+| Kafka | `station-status`, 3 partitions in a fresh broker; key = station ID |
+| Silver fact | `data/silver/v2/fact_station_status`: one row per station and feed update timestamp |
+| Silver dimension | `data/silver/v2/dim_station`: current station name, coordinates, capacity; type-1 snapshot replacement |
+| Silver quarantine | `data/silver/v2/quarantine`: rejected JSON, explanation and Kafka topic/partition/offset |
+| Gold | `data/gold/v2`: latest station view, latest network KPIs, 15-minute network metrics and shortage alerts |
+
+- **Event identity:** canonical `source_updated:station_id`. This also works with legacy messages that lack event IDs.
+- **Recovery:** Spark checkpoint tracks Kafka source progress; producer marker advances only after deliveries are acknowledged. A retried Spark micro-batch uses insert-only Delta MERGEs, making fact and quarantine writes individually idempotent.
+- **Duplicates and late data:** earlier lesson scripts demonstrate bounded watermark-based deduplication. The consolidated pipeline uses durable Delta MERGE by event ID (first write wins) instead of dropping old observations using a watermark. Older retained events can be replayed safely. No global atomic transaction spans fact, quarantine and Gold tables; a failed batch is retried.
+- **Data quality:** reject malformed JSON, missing station IDs, invalid counts/flags and missing or invalid event/collection timestamps. Preserve raw messages and rejection reasons. Missing optional e-bike/disabled counts remain null. A five-minute clock-skew allowance rejects implausibly future event or collection timestamps without discarding historical replay. Metadata refresh retains the latest valid snapshot if the feed is unchanged or regresses.
+- **Time:** source update time = event time; station last report = station-reported time; collection time = ingestion time; Spark processing time retained for lineage. Ingestion latency is recorded in seconds.
+- **Gold:** latest snapshot uses the maximum feed event time and left-joins station metadata. The 15-minute metrics select the last observation per station per bucket to avoid double-counting repeated polls.
+- **Alerts:** bike shortages apply only to installed, renting stations with zero bikes; dock shortages only to installed, returning stations with zero docks. Availability percentages use eligible station counts as denominators and are snapshot-based SLA proxies, not contractual guarantees.
+- **Monitoring:** structured console logs, quarantine count, metadata coverage, ingestion latency, snapshot freshness; dashboard explicitly warns when source data is stale.
+
+The `v2` paths intentionally protect any existing lesson-era Delta tables and checkpoints.
+
+## Individual stages and replay
+
+```bash
+python -m bikeshare.ingest --once
+python -m bikeshare.silver          # process backlog then exit
+python -m bikeshare.gold            # requires fact and dimension tables
+python -m bikeshare.ingest          # continuously poll (separate terminal)
+python -m bikeshare.silver --continuous
+```
+
+Run either the orchestrator or individual producer/Silver jobs; do not run two Silver queries against the same checkpoint/table simultaneously. Refresh metadata using the orchestrator. To test duplicate resistance, run `python -m bikeshare.pipeline --force` to publish the current snapshot again; the Silver fact's event key remains unique.
+
+The v2 producer cursor assumes broker identity and retained topic have not been reset. If intentionally replacing the broker/topic, use a separate `BIKESHARE_DATA_DIR` for a clean test or explicitly manage offsets and producer state; do not blindly delete checkpoints. Kafka retirement of unread offsets causes an explicit failure rather than silently skipping records. For recovery of data older than Kafka retention, Bronze archive replay is a future extension.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+# Optional, requires Java, PySpark, Delta and Maven dependencies:
+RUN_SPARK_TESTS=1 python -m unittest discover -s tests -v
+```
+
+Unit tests exercise snapshot validation, event IDs, TTL, atomic writes, delivery failure and producer cursor recovery. Integration tests exercise Spark parsing/quarantine, timestamp quality, metadata refresh, operational metrics and idempotent Delta writes on synthetic fixtures. GitHub Actions runs unit and Spark/Delta integration checks on pull requests and pushes to main. They do not require the live API or Kafka.
+
+## Configuration
+
+Environment variables (optional): `BIKESHARE_DATA_DIR`, `GBFS_BASE_URL`, `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_TOPIC`. Default data paths and broker match the original local project. Use distinct data/checkpoint directories when switching topics or clusters.
+
+## Repository structure
+
+```text
+bikeshare/         # reusable ingestion, transformation and orchestration modules
+dashboard.py       # Streamlit UI
+tests/             # deterministic tests and optional Spark/Delta integration
+compose.yaml       # local Kafka broker
+requirements.txt   # runtime dependencies
+spark_*.py         # original step-by-step learning scripts
+fetch_*.py         # original GBFS exploration scripts
+```
+
+## Scope
+
+This is a local single-broker portfolio implementation, not a managed production deployment. The existing Compose container is not changed to avoid disrupting your earlier Kafka data; deleting the container can lose its retained messages. Gold recomputes the retained Silver history each cycle, which is reasonable for a small local dataset but should be made incremental at larger scale. Kafka replication, cloud object storage, schema registry, durable Bronze replay, distributed compute, external alert delivery, and continuous deployment are future extensions. Source data may change or be temporarily unavailable. No simulated or unverified operational results are claimed.
